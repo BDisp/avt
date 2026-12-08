@@ -571,6 +571,21 @@ impl Row {
         self.len() == 0
     }
 
+    /// Returns one cell per terminal column, including zero-width trailing
+    /// cells following wide grapheme clusters.
+    ///
+    /// ```
+    /// let mut terminal = avt::Terminal::new(8, 1)?;
+    /// terminal.feed("🐻‍❄️x");
+    /// let row = terminal.screen().row(0).unwrap();
+    /// let visible: Vec<_> = row.cells().iter().enumerate()
+    ///     .filter(|(_, cell)| cell.width() > 0)
+    ///     .map(|(column, cell)| (column, cell.contents().trim_end()))
+    ///     .filter(|(_, contents)| !contents.is_empty())
+    ///     .collect();
+    /// assert_eq!(visible, [(0, "🐻‍❄️"), (2, "x")]);
+    /// # Ok::<(), avt::InvalidSize>(())
+    /// ```
     pub fn cells(&self) -> &[Cell] {
         &self.cells
     }
@@ -596,6 +611,8 @@ impl Row {
         Chunks::new(i, predicate)
     }
 
+    /// Iterates over all Unicode scalars in the visible clusters, skipping
+    /// trailing cells. A cluster can contribute more than one scalar.
     pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
         self.cells
             .iter()
@@ -603,6 +620,8 @@ impl Row {
             .flat_map(|cell| cell.contents().chars())
     }
 
+    /// Returns the full row text, including trailing blank cells, without
+    /// duplicating the trailing column of wide clusters.
     pub fn text(&self) -> String {
         self.chars().collect()
     }

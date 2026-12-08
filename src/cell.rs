@@ -71,6 +71,8 @@ impl fmt::Debug for Cluster {
     }
 }
 
+/// A terminal column containing a grapheme cluster or the trailing half of a
+/// wide cluster. Cells are owned and cloneable, but do not implement `Copy`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell(Cluster, Occupancy, Pen);
 
@@ -138,6 +140,7 @@ impl Cell {
     }
 
     /// Returns the complete grapheme cluster stored in this cell.
+    /// Renderers should skip trailing cells, identified by [`Cell::width`] == 0.
     pub fn contents(&self) -> &str {
         self.0.as_str()
     }
@@ -154,6 +157,7 @@ impl Cell {
         self.1
     }
 
+    /// Returns 1 or 2 for a cluster, or 0 for the trailing column of a wide cluster.
     pub fn width(&self) -> u8 {
         self.1.width()
     }

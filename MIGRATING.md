@@ -15,8 +15,10 @@ This guide includes Git-tagged versions as well as crates.io releases.
 ## Unreleased
 
 - `Cell` is no longer `Copy`; borrow cells or use `clone()` when an owned
-  snapshot is needed. Renderers should use `Cell::contents()` for the full
-  grapheme cluster, since `Cell::char()` returns only its first scalar.
+  snapshot is needed. Replace iterator `.copied()` calls with `.cloned()`.
+  Renderers should use `Cell::contents()` for the full grapheme cluster, since
+  `Cell::char()` returns only its first scalar. Skip cells with `width() == 0`,
+  which are the trailing columns of wide clusters.
 
 ## 0.21
 
