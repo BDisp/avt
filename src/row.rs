@@ -3,7 +3,6 @@ use crate::cell::{Cell, Occupancy, display_width};
 use crate::pen::Pen;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Index, IndexMut, Range, RangeFull};
 
@@ -62,7 +61,7 @@ impl ReflowCursor {
 impl Clone for Row {
     fn clone(&self) -> Self {
         Self {
-            cells: self.cells.clone(),
+            cells: Cell::clone_slice(&self.cells),
             wraps_to_next: self.wraps_to_next,
             marks: Vec::new(),
         }
@@ -78,7 +77,9 @@ impl PartialEq for Row {
 impl Row {
     pub(crate) fn blank(cols: usize, pen: Pen) -> Self {
         Row {
-            cells: vec![Cell::blank(pen); cols],
+            cells: core::iter::repeat_with(|| Cell::blank(pen))
+                .take(cols)
+                .collect(),
             wraps_to_next: false,
             marks: Vec::new(),
         }
@@ -175,12 +176,7 @@ impl Row {
                 break;
             }
 
-            // Printable ASCII is a single UTF-8 byte.
-            cell.set(
-                core::str::from_utf8(&[byte]).unwrap(),
-                Occupancy::Single,
-                pen,
-            );
+            cell.set_ascii(byte, pen);
             written += 1;
         }
 
@@ -370,7 +366,7 @@ impl Row {
             }
 
             self.append_marks(&mut other, self.len());
-            self.cells.extend(&other[0..needed]);
+            self.cells.extend(other[0..needed].iter().cloned());
             let mut cells = other.cells;
             cells.rotate_left(needed);
             cells.truncate(cells.len() - needed);
@@ -393,7 +389,7 @@ impl Row {
         }
 
         self.append_marks(&mut other, self.len());
-        self.cells.extend(&other[..]);
+        self.cells.extend(other.cells.iter().cloned());
 
         if !other.wraps_to_next {
             self.wraps_to_next = false;
@@ -417,7 +413,7 @@ impl Row {
     }
 
     pub(crate) fn expand(&mut self, len: usize) {
-        let filler = core::iter::repeat_n(Cell::blank(Pen::default()), len - self.len());
+        let filler = core::iter::repeat_with(|| Cell::blank(Pen::default())).take(len - self.len());
         self.cells.extend(filler);
     }
 
@@ -678,16 +674,16 @@ impl<'a, I: Iterator<Item = &'a Cell>, F: Fn(&Cell, &Cell) -> bool> Iterator for
     fn next(&mut self) -> Option<Self::Item> {
         for cell in self.iter.by_ref() {
             if self.cells.is_empty() {
-                self.cells.push(*cell);
+                self.cells.push(cell.clone());
                 continue;
             }
 
             if (self.predicate)(self.cells.last().unwrap(), cell) {
                 let cells = core::mem::take(&mut self.cells);
-                self.cells.push(*cell);
+                self.cells.push(cell.clone());
                 return Some(cells);
             } else {
-                self.cells.push(*cell);
+                self.cells.push(cell.clone());
             }
         }
 

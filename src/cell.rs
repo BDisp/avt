@@ -1,11 +1,13 @@
 use crate::pen::Pen;
 use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::fmt;
 use core::str;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// Bytes reserved for one grapheme cluster. Family ZWJ sequences fit in 25.
+/// Bytes reserved inline; longer graphemes use shared storage.
 pub(crate) const MAX_CLUSTER_BYTES: usize = 32;
 
 /// The number of terminal columns occupied by a single grapheme cluster.
@@ -21,49 +23,45 @@ pub(crate) fn clusters_form_one_grapheme(left: &str, right: &str) -> bool {
     graphemes.next().is_some() && graphemes.next().is_none()
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-struct Cluster {
-    bytes: [u8; MAX_CLUSTER_BYTES],
-    len: u8,
+#[derive(Clone, PartialEq, Eq)]
+enum Cluster {
+    Inline {
+        bytes: [u8; MAX_CLUSTER_BYTES],
+        len: u8,
+    },
+    Heap(Arc<str>),
 }
 
 impl Cluster {
     const fn space() -> Self {
         let mut bytes = [0u8; MAX_CLUSTER_BYTES];
         bytes[0] = b' ';
-        Self { bytes, len: 1 }
+        Self::Inline { bytes, len: 1 }
     }
 
     fn from_str(s: &str) -> Self {
-        let mut bytes = [0u8; MAX_CLUSTER_BYTES];
-        let mut len = 0usize;
-
-        for ch in s.chars() {
-            let n = ch.len_utf8();
-            if len + n > MAX_CLUSTER_BYTES {
-                debug_assert!(
-                    false,
-                    "grapheme exceeds {MAX_CLUSTER_BYTES} inline bytes: {s:?}"
-                );
-                break;
-            }
-            ch.encode_utf8(&mut bytes[len..]);
-            len += n;
-        }
-
-        if len == 0 {
+        if s.is_empty() {
             return Self::space();
         }
-
-        Self {
+        if s.len() > MAX_CLUSTER_BYTES {
+            return Self::Heap(Arc::from(s));
+        }
+        let mut bytes = [0u8; MAX_CLUSTER_BYTES];
+        bytes[..s.len()].copy_from_slice(s.as_bytes());
+        Self::Inline {
             bytes,
-            len: len as u8,
+            len: s.len() as u8,
         }
     }
 
     fn as_str(&self) -> &str {
-        // Only UTF-8 scalars are written in `from_str`.
-        unsafe { str::from_utf8_unchecked(&self.bytes[..self.len as usize]) }
+        match self {
+            // SAFETY: space() and from_str() store only complete valid UTF-8.
+            Self::Inline { bytes, len } => unsafe {
+                str::from_utf8_unchecked(&bytes[..*len as usize])
+            },
+            Self::Heap(s) => s,
+        }
     }
 }
 
@@ -73,7 +71,7 @@ impl fmt::Debug for Cluster {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell(Cluster, Occupancy, Pen);
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -94,6 +92,39 @@ impl Occupancy {
 }
 
 impl Cell {
+    /// Clones a row's cells, copying inline-only rows in bulk.
+    pub(crate) fn clone_slice(cells: &[Cell]) -> Vec<Cell> {
+        // Keep this exhaustive so adding an owned field forces a review of
+        // the bulk-copy safety argument below.
+        fn is_inline(Cell(cluster, occupancy, pen): &Cell) -> bool {
+            fn assert_copy<T: Copy>(_: &T) {}
+            assert_copy(occupancy);
+            assert_copy(pen);
+            match cluster {
+                Cluster::Inline { bytes, len } => {
+                    assert_copy(bytes);
+                    assert_copy(len);
+                    true
+                }
+                Cluster::Heap(_) => false,
+            }
+        }
+
+        if cells.iter().all(is_inline) {
+            let mut result = Vec::with_capacity(cells.len());
+            // SAFETY: Inline clusters, Occupancy, and Pen contain no owned
+            // resources. Duplicating them cannot duplicate ownership; the
+            // destination is allocated separately and has sufficient capacity.
+            // If Cell gains another owned field, this fast path must be revised.
+            unsafe {
+                core::ptr::copy_nonoverlapping(cells.as_ptr(), result.as_mut_ptr(), cells.len());
+                result.set_len(cells.len());
+            }
+            result
+        } else {
+            cells.to_vec()
+        }
+    }
     pub(crate) fn new(contents: &str, occupancy: Occupancy, pen: Pen) -> Self {
         Cell(Cluster::from_str(contents), occupancy, pen)
     }
@@ -138,6 +169,24 @@ impl Cell {
         self.1 = occupancy;
         self.2 = pen;
     }
+
+    #[inline]
+    pub(crate) fn set_ascii(&mut self, byte: u8, pen: Pen) {
+        debug_assert!((b' '..=b'~').contains(&byte));
+        if let Cluster::Inline { bytes, len } = &mut self.0 {
+            // Keep the unused bytes zeroed, as in Cluster::from_str: equality
+            // compares the complete inline representation.
+            bytes[1..usize::from(*len)].fill(0);
+            bytes[0] = byte;
+            *len = 1;
+        } else {
+            let mut bytes = [0; MAX_CLUSTER_BYTES];
+            bytes[0] = byte;
+            self.0 = Cluster::Inline { bytes, len: 1 };
+        }
+        self.1 = Occupancy::Single;
+        self.2 = pen;
+    }
 }
 
 impl Default for Cell {
@@ -151,14 +200,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cell_storage_does_not_need_drop() {
-        fn assert_copy<T: Copy>() {}
-        assert_copy::<Cell>();
-        assert!(
-            !std::mem::needs_drop::<Cell>(),
-            "Cell holds a heap String ({} bytes); cluster text should be inline so Cell can stay Copy",
-            std::mem::size_of::<Cell>()
-        );
+    fn long_cluster_is_preserved() {
+        let cluster = "a\u{301}".repeat(100);
+        let cell = Cell::new(&cluster, Occupancy::Single, Pen::default());
+        assert_eq!(cell.contents(), cluster);
+    }
+
+    #[test]
+    fn cloning_inline_and_mixed_cells_preserves_text_and_ownership() {
+        let cluster = alloc::format!("a{}", "\u{301}".repeat(100));
+        let pen = Pen::default();
+        let inline = [Cell::new("a", Occupancy::Single, pen), Cell::blank(pen)];
+        let inline_copy = Cell::clone_slice(&inline);
+        assert_eq!(inline_copy, inline);
+
+        let mixed = [
+            inline[0].clone(),
+            Cell::new(&cluster, Occupancy::Single, pen),
+        ];
+        let copy = Cell::clone_slice(&mixed);
+        if let (Cluster::Heap(left), Cluster::Heap(right)) = (&mixed[1].0, &copy[1].0) {
+            assert!(Arc::ptr_eq(left, right));
+        } else {
+            panic!("long cluster must use shared storage");
+        }
+        drop(mixed);
+        assert_eq!(copy[1].contents(), cluster);
+    }
+
+    #[test]
+    fn ascii_replacement_clears_inline_bytes_and_releases_shared_text() {
+        let pen = Pen::default();
+        let mut cell = Cell::new("e\u{301}", Occupancy::Single, pen);
+        cell.set_ascii(b'X', pen);
+        assert_eq!(cell, Cell::new("X", Occupancy::Single, pen));
+
+        let long = alloc::format!("a{}", "\u{301}".repeat(100));
+        let mut cell = Cell::new(&long, Occupancy::Single, pen);
+        let snapshot = cell.clone();
+        cell.set_ascii(b' ', pen);
+        assert_eq!(cell, Cell::blank(pen));
+        assert_eq!(snapshot.contents(), long);
+    }
+
+    #[test]
+    fn clone_slice_handles_empty_and_boundary_sized_clusters() {
+        assert!(Cell::clone_slice(&[]).is_empty());
+        let pen = Pen::default();
+        let inline = alloc::format!("a{}", "\u{301}".repeat(15));
+        let heap = alloc::format!("a{}", "\u{301}".repeat(16));
+        assert_eq!(inline.len(), 31);
+        assert_eq!(heap.len(), 33);
+        let cells = [
+            Cell::new(&inline, Occupancy::Single, pen),
+            Cell::new(&heap, Occupancy::Single, pen),
+        ];
+        let copy = Cell::clone_slice(&cells);
+        drop(cells);
+        assert_eq!(copy[0].contents(), inline);
+        assert_eq!(copy[1].contents(), heap);
     }
 
     #[test]

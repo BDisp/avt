@@ -900,6 +900,57 @@ mod tests {
         assert_eq!(terminal.cursor().position(), Some((3, 0)));
     }
 
+    fn assert_long_emoji_round_trips(split: bool) {
+        let emoji = "👩🏿‍❤️‍💋‍👨🏻";
+        assert_eq!(emoji.len(), 35);
+        let input = format!("{emoji}|");
+        let mut original = Terminal::new(12, 2).unwrap();
+
+        if split {
+            for scalar in input.chars() {
+                original.feed(scalar);
+            }
+        } else {
+            original.feed(input.as_str());
+        }
+
+        let mut replayed = Terminal::new(12, 2).unwrap();
+        replayed.feed(original.dump());
+
+        for terminal in [&original, &replayed] {
+            let row = terminal.screen().row(0).unwrap();
+            assert_eq!(row.cells()[0].width(), 2);
+            assert_eq!(row.cells()[1].width(), 0);
+            assert_eq!(row.cells()[2].contents(), "|");
+            assert_eq!(row.cells()[0].contents(), emoji);
+            assert_eq!(row.text().trim_end(), input.as_str());
+        }
+    }
+
+    #[test]
+    fn long_emoji_round_trips_in_one_feed() {
+        assert_long_emoji_round_trips(false);
+    }
+
+    #[test]
+    fn long_emoji_round_trips_across_scalar_feeds() {
+        assert_long_emoji_round_trips(true);
+    }
+
+    #[test]
+    fn snapshot_keeps_mixed_inline_and_long_clusters_after_overwrite() {
+        let emoji = "👩🏿‍❤️‍💋‍👨🏻";
+        let mut terminal = Terminal::new(12, 2).unwrap();
+        terminal.feed(format!("a{emoji}z"));
+        let snapshot = terminal.screen().row(0).unwrap().clone();
+        terminal.feed("\r\x1b[2K");
+        drop(terminal);
+        assert_eq!(snapshot.text().trim_end(), format!("a{emoji}z"));
+        let copy = snapshot.clone();
+        drop(snapshot);
+        assert_eq!(copy.text().trim_end(), format!("a{emoji}z"));
+    }
+
     #[test]
     fn feed_and_char_feed_form_the_same_grapheme_clusters() {
         let cluster = "🐻‍❄️";
