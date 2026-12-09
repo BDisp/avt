@@ -900,6 +900,88 @@ mod tests {
         assert_eq!(terminal.cursor().position(), Some((3, 0)));
     }
 
+    fn assert_heart_emoji(split: bool) {
+        let mut terminal = Terminal::new(8, 2).unwrap();
+        if split {
+            for ch in "❤️|".chars() {
+                terminal.feed(ch);
+            }
+        } else {
+            terminal.feed("❤️|");
+        }
+        let row = terminal.screen().row(0).unwrap();
+        assert_eq!(row.cells()[0].contents(), "❤️");
+        assert_eq!(row.cells()[0].width(), 2);
+        assert_eq!(row.cells()[1].width(), 0);
+        assert_eq!(row.cells()[2].contents(), "|");
+        assert_eq!(terminal.cursor().position(), Some((3, 0)));
+        let mut replayed = Terminal::new(8, 2).unwrap();
+        replayed.feed(terminal.dump());
+        assert_dump_equivalent(&terminal, &replayed);
+    }
+
+    #[test]
+    fn heart_emoji_in_one_feed() {
+        assert_heart_emoji(false);
+    }
+
+    #[test]
+    fn heart_emoji_across_character_feeds() {
+        assert_heart_emoji(true);
+    }
+
+    #[test]
+    fn heart_emoji_expands_at_right_edge() {
+        for split in [false, true] {
+            let mut terminal = Terminal::new(4, 2).unwrap();
+            let input = "abc❤️|";
+            if split {
+                for ch in input.chars() {
+                    terminal.feed(ch);
+                }
+            } else {
+                terminal.feed(input);
+            }
+            assert_eq!(terminal.screen().row(0).unwrap().text(), "abc ");
+            let row = terminal.screen().row(1).unwrap();
+            assert_eq!(row.cells()[0].contents(), "❤️");
+            assert_eq!(row.cells()[0].width(), 2);
+            assert_eq!(row.cells()[1].width(), 0);
+            assert_eq!(row.cells()[2].contents(), "|");
+        }
+    }
+
+    #[test]
+    fn heart_emoji_expansion_in_insert_mode_preserves_following_text() {
+        let mut terminal = Terminal::new(8, 1).unwrap();
+        terminal.feed("abcd\r\x1b[4h❤️");
+        let row = terminal.screen().row(0).unwrap();
+        assert_eq!(row.cells()[0].contents(), "❤️");
+        assert_eq!(row.cells()[0].width(), 2);
+        assert_eq!(row.cells()[2].contents(), "a");
+        assert_eq!(row.text().trim_end(), "❤️abcd");
+    }
+
+    #[test]
+    fn heart_emoji_expands_at_right_edge_without_autowrap() {
+        for split in [false, true] {
+            let mut terminal = Terminal::new(4, 2).unwrap();
+            terminal.feed("\x1b[?7l");
+            if split {
+                for ch in "abc❤️".chars() {
+                    terminal.feed(ch);
+                }
+            } else {
+                terminal.feed("abc❤️");
+            }
+            let row = terminal.screen().row(0).unwrap();
+            assert_eq!(row.cells()[2].contents(), "❤️");
+            assert_eq!(row.cells()[2].width(), 2);
+            assert_eq!(row.cells()[3].width(), 0);
+            assert_eq!(terminal.cursor().position(), Some((3, 0)));
+        }
+    }
+
     fn assert_long_emoji_round_trips(split: bool) {
         let emoji = "👩🏿‍❤️‍💋‍👨🏻";
         assert_eq!(emoji.len(), 35);

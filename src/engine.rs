@@ -51,6 +51,9 @@ pub(crate) struct Engine {
     // The previous function printed a graphic character, so a following
     // combining mark or ZWJ sequence can extend that cell.
     last_was_print: bool,
+    // With autowrap disabled, a single-width print in the last column leaves
+    // the cursor on that cell, rather than one column after it.
+    last_print_on_edge: bool,
 }
 
 /// Identifies the primary or alternate screen.
@@ -242,6 +245,7 @@ impl Engine {
             primary_saved_cursor: None,
             alternate_saved_cursor: None,
             last_was_print: false,
+            last_print_on_edge: false,
         }
     }
 
@@ -830,7 +834,7 @@ impl Engine {
                 if self.previous_cluster_is_non_ascii() {
                     let mut buf = [0u8; 4];
 
-                    if self.try_compose(ch.encode_utf8(&mut buf)) {
+                    if self.try_compose(ch.encode_utf8(&mut buf), &mut dirty) {
                         dirty.end = self.cursor.row + 1;
                         continue;
                     }
@@ -847,6 +851,7 @@ impl Engine {
                     chars = text[written..].chars();
                     self.advance_cursor_after_print(written);
                     self.last_was_print = true;
+                    self.last_print_on_edge = !self.auto_wrap_mode && pos.0 + written == self.cols;
                     dirty.end = self.cursor.row + 1;
                     continue;
                 }
@@ -880,22 +885,29 @@ impl Engine {
         let mut buf = [0u8; 4];
         let cluster = ch.encode_utf8(&mut buf);
 
-        if self.try_compose(cluster) {
+        if self.try_compose(cluster, dirty) {
             dirty.end = self.cursor.row + 1;
             return;
         }
 
+        let printed_on_edge =
+            !self.auto_wrap_mode && self.cursor.col == self.cols - 1 && display_width(cluster) == 1;
         self.place_cluster(cluster, dirty);
         self.last_was_print = true;
+        self.last_print_on_edge = printed_on_edge;
     }
 
     fn previous_cluster_is_non_ascii(&self) -> bool {
-        if !self.last_was_print || self.cursor.col == 0 {
+        if !self.last_was_print || (self.cursor.col == 0 && !self.last_print_on_edge) {
             return false;
         }
 
         let row = self.cursor.row;
-        let mut col = self.cursor.col - 1;
+        let mut col = if self.last_print_on_edge {
+            self.cursor.col
+        } else {
+            self.cursor.col - 1
+        };
 
         while col > 0 && self.active_buffer()[(col, row)].occupancy() == Occupancy::WideTail {
             col -= 1;
@@ -907,13 +919,20 @@ impl Engine {
             .any(|byte| !matches!(byte, b' '..=b'~'))
     }
 
-    fn try_compose(&mut self, cluster: &str) -> bool {
-        if !self.last_was_print || cluster.is_empty() || self.cursor.col == 0 {
+    fn try_compose(&mut self, cluster: &str, dirty: &mut Range<usize>) -> bool {
+        if !self.last_was_print
+            || cluster.is_empty()
+            || (self.cursor.col == 0 && !self.last_print_on_edge)
+        {
             return false;
         }
 
         let row = self.cursor.row;
-        let mut col = self.cursor.col - 1;
+        let mut col = if self.last_print_on_edge {
+            self.cursor.col
+        } else {
+            self.cursor.col - 1
+        };
 
         while col > 0 && self.active_buffer()[(col, row)].occupancy() == Occupancy::WideTail {
             col -= 1;
@@ -929,13 +948,44 @@ impl Engine {
         combined.push_str(existing);
         combined.push_str(cluster);
 
-        if display_width(&combined) != self.active_buffer()[(col, row)].width() as usize {
+        let occupancy = self.active_buffer()[(col, row)].occupancy();
+        let old_width = occupancy.width() as usize;
+        let new_width = display_width(&combined);
+        let pen = *self.active_buffer()[(col, row)].pen();
+
+        if new_width == old_width {
+            self.active_buffer_mut()[row][col].set(&combined, occupancy, pen);
+        } else if col + new_width <= self.cols {
+            if self.insert_mode && new_width > old_width {
+                self.active_buffer_mut()[row].insert_blanks(
+                    col + old_width,
+                    new_width - old_width,
+                    pen,
+                );
+            }
+            self.active_buffer_mut()[row].replace_cluster(col, &combined, pen);
+            self.cursor.col = col + new_width;
+            self.last_print_on_edge =
+                !self.auto_wrap_mode && self.cursor.col == self.cols && new_width == 1;
+            if self.cursor.col == self.cols && !self.auto_wrap_mode {
+                self.cursor.col = self.cols - 1;
+            }
+        } else if self.auto_wrap_mode && new_width <= self.cols {
+            self.active_buffer_mut()[row].clear(col..col + old_width, &pen);
+            let current_pen = self.pen;
+            self.pen = pen;
+            dirty.start = dirty.start.min(row);
+            self.wrap_and_print_at_row_start(&combined, dirty);
+            self.pen = current_pen;
+            self.last_print_on_edge = false;
+        } else if !self.auto_wrap_mode && new_width <= self.cols {
+            let start = self.cols - new_width;
+            self.active_buffer_mut()[row].replace_cluster(start, &combined, pen);
+            self.cursor.col = self.cols - 1;
+            self.last_print_on_edge = false;
+        } else {
             return false;
         }
-
-        let occupancy = self.active_buffer()[(col, row)].occupancy();
-        let pen = *self.active_buffer()[(col, row)].pen();
-        self.active_buffer_mut()[row][col].set(&combined, occupancy, pen);
         true
     }
 
