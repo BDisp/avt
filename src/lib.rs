@@ -12,6 +12,9 @@
 //! A [`Row`] is one physical terminal row. [`Screen::visible_rows`] and
 //! [`Screen::all_rows`] expose physical rows; [`Screen::text`] joins soft-wrapped
 //! rows into logical text lines. [`Screen::line_at`] returns a borrowed [`Line`].
+//! Standalone zero-width scalars attach to the previous visible cell without
+//! advancing the cursor, or are discarded when there is no accessible previous
+//! cell. A cell can therefore contain text spanning multiple grapheme clusters.
 //!
 //! Stateful observers should be reused across calls when collecting
 //! dirty rows, transcripts, or shell integration events. Feed boundaries
@@ -1057,6 +1060,141 @@ mod tests {
         let row = terminal.screen().row(0).unwrap();
         assert_eq!(row.cells()[0].contents(), "e\u{0301}");
         assert_eq!(terminal.cursor().position(), Some((1, 0)));
+    }
+
+    #[test]
+    fn standalone_zero_width_controls_preserve_columns_and_replay() {
+        for control in ['\u{feff}', '\u{200b}', '\u{2060}'] {
+            for split in [false, true] {
+                let mut terminal = Terminal::new(8, 2).unwrap();
+                let input = format!("A{control}B");
+                if split {
+                    for ch in input.chars() {
+                        terminal.feed(ch);
+                    }
+                } else {
+                    terminal.feed(input.as_str());
+                }
+
+                let row = terminal.screen().row(0).unwrap();
+                assert_eq!(row.cells()[0].contents(), format!("A{control}"));
+                assert_eq!(row.cells()[0].width(), 1);
+                assert_eq!(row.cells()[1].contents(), "B");
+                assert_eq!(row.text().trim_end(), input);
+                assert_eq!(terminal.cursor().position(), Some((2, 0)));
+
+                let snapshot = row.clone();
+                let mut replayed = Terminal::new(8, 2).unwrap();
+                replayed.feed(terminal.dump());
+                assert_dump_equivalent(&terminal, &replayed);
+                drop(terminal);
+                assert_eq!(snapshot.text().trim_end(), input);
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_zero_width_controls_at_start_and_pending_wrap() {
+        for control in ['\u{feff}', '\u{200b}', '\u{2060}'] {
+            for split in [false, true] {
+                let input = format!("{control}1234{control}X");
+                let mut terminal = Terminal::new(4, 2).unwrap();
+                if split {
+                    for ch in input.chars() {
+                        terminal.feed(ch);
+                    }
+                } else {
+                    terminal.feed(input.as_str());
+                }
+                let first = terminal.screen().row(0).unwrap();
+                assert_eq!(first.text(), format!("1234{control}"));
+                assert!(first.wraps_to_next());
+                assert_eq!(terminal.screen().row(1).unwrap().cells()[0].contents(), "X");
+                assert_eq!(terminal.cursor().position(), Some((1, 1)));
+                let mut replayed = Terminal::new(4, 2).unwrap();
+                replayed.feed(terminal.dump());
+                assert_dump_equivalent(&terminal, &replayed);
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_zero_width_controls_between_wide_graphemes() {
+        for control in ['\u{feff}', '\u{200b}', '\u{2060}'] {
+            for split in [false, true] {
+                let input = format!("🍎{control}👩‍👧B");
+                let mut terminal = Terminal::new(8, 2).unwrap();
+                if split {
+                    for ch in input.chars() {
+                        terminal.feed(ch);
+                    }
+                } else {
+                    terminal.feed(input.as_str());
+                }
+                let row = terminal.screen().row(0).unwrap();
+                assert_eq!(row.cells()[0].contents(), format!("🍎{control}"));
+                assert_eq!(row.cells()[0].width(), 2);
+                assert_eq!(row.cells()[1].width(), 0);
+                assert_eq!(row.cells()[2].contents(), "👩‍👧");
+                assert_eq!(row.cells()[2].width(), 2);
+                assert_eq!(row.cells()[4].contents(), "B");
+                assert_eq!(terminal.cursor().position(), Some((5, 0)));
+                let mut replayed = Terminal::new(8, 2).unwrap();
+                replayed.feed(terminal.dump());
+                assert_dump_equivalent(&terminal, &replayed);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_width_control_uses_previous_cell_after_cursor_movement() {
+        let mut terminal = Terminal::new(8, 1).unwrap();
+        terminal.feed("ABC\x1b[2G\u{200b}X");
+        let row = terminal.screen().row(0).unwrap();
+        assert_eq!(row.cells()[0].contents(), "A\u{200b}");
+        assert_eq!(row.cells()[1].contents(), "X");
+        assert_eq!(row.cells()[2].contents(), "C");
+    }
+
+    #[test]
+    fn zero_width_controls_use_the_soft_wrapped_preceding_row() {
+        for control in ['\u{feff}', '\u{200b}', '\u{2060}'] {
+            let mut terminal = Terminal::new(4, 2).unwrap();
+            let mut dirty = DirtyRows::new();
+            terminal.feed_with("abcdX\r", &mut dirty);
+            let rows = terminal.feed_with(control, &mut dirty);
+            assert_eq!(rows, [0]);
+            assert_eq!(
+                terminal.screen().row(0).unwrap().cells()[3].contents(),
+                format!("d{control}")
+            );
+            assert_eq!(terminal.screen().row(1).unwrap().cells()[0].contents(), "X");
+            assert_eq!(terminal.cursor().position(), Some((0, 1)));
+            let mut replayed = Terminal::new(4, 2).unwrap();
+            replayed.feed(terminal.dump());
+            assert_dump_equivalent(&terminal, &replayed);
+        }
+    }
+
+    #[test]
+    fn zero_width_controls_keep_previous_style_across_sgr() {
+        let mut terminal = Terminal::new(4, 1).unwrap();
+        terminal.feed("A\x1b[31m\u{200b}B");
+        let row = terminal.screen().row(0).unwrap();
+        assert_eq!(row.cells()[0].contents(), "A\u{200b}");
+        assert_eq!(row.cells()[0].pen().foreground(), None);
+        assert_ne!(row.cells()[1].pen().foreground(), None);
+    }
+
+    #[test]
+    fn zero_width_controls_at_right_edge_without_autowrap() {
+        for control in ['\u{feff}', '\u{200b}', '\u{2060}'] {
+            let mut terminal = Terminal::new(4, 1).unwrap();
+            terminal.feed(format!("\x1b[?7labcd{control}"));
+            let row = terminal.screen().row(0).unwrap();
+            assert_eq!(row.cells()[3].contents(), format!("d{control}"));
+            assert_eq!(terminal.cursor().position(), Some((3, 0)));
+        }
     }
 
     #[test]

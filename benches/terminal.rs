@@ -84,6 +84,10 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     for (name, text) in [
         ("plain", "abcdefghijklmnopqrstuvwxyz012345".repeat(2048)),
         ("unicode", "hé界🦀".repeat(4096)),
+        (
+            "zero-width controls",
+            "ab\u{200b}cd\u{2060}ef\u{feff}".repeat(2048),
+        ),
         ("CJK with spaces", "界 ".repeat(8192)),
         (
             "ASCII over wide cells",

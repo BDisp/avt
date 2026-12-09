@@ -19,6 +19,11 @@ This guide includes Git-tagged versions as well as crates.io releases.
   Renderers should use `Cell::contents()` for the full grapheme cluster, since
   `Cell::char()` returns only its first scalar. Skip cells with `width() == 0`,
   which are the trailing columns of wide clusters.
+- Standalone zero-width characters are attached to the preceding visible cell
+  without advancing the cursor, or discarded if that cell is inaccessible,
+  including when it exists only in scrollback. A cell's `contents()` may
+  therefore include more than one grapheme cluster. Screen text, snapshots and
+  dump/replay preserve attached characters; this does not add word wrapping.
 
 ## 0.21
 

@@ -14,6 +14,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::ops::Range;
+use unicode_width::UnicodeWidthChar;
 
 /// Synchronous notifications emitted while the engine mutates screen state.
 pub(crate) trait Effects {
@@ -890,11 +891,45 @@ impl Engine {
             return;
         }
 
+        // A zero-width scalar with a grapheme boundary still belongs to the
+        // previous cell in kitty's terminal-cell algorithm. At the start of a
+        // line with no soft-wrapped predecessor there is nowhere to store it.
+        if ch.width() == Some(0) {
+            self.append_zero_width(cluster, dirty);
+            return;
+        }
+
         let printed_on_edge =
             !self.auto_wrap_mode && self.cursor.col == self.cols - 1 && display_width(cluster) == 1;
         self.place_cluster(cluster, dirty);
         self.last_was_print = true;
         self.last_print_on_edge = printed_on_edge;
+    }
+
+    fn append_zero_width(&mut self, text: &str, dirty: &mut Range<usize>) {
+        let (row, mut col) = if self.last_was_print && self.last_print_on_edge {
+            (self.cursor.row, self.cursor.col)
+        } else if self.cursor.col > 0 {
+            (self.cursor.row, self.cursor.col - 1)
+        } else if self.cursor.row > 0 && self.active_buffer()[self.cursor.row - 1].wraps_to_next() {
+            (self.cursor.row - 1, self.cols - 1)
+        } else {
+            return;
+        };
+
+        while col > 0 && self.active_buffer()[(col, row)].occupancy() == Occupancy::WideTail {
+            col -= 1;
+        }
+
+        let cell = &self.active_buffer()[(col, row)];
+        let mut contents = String::with_capacity(cell.contents().len() + text.len());
+        contents.push_str(cell.contents());
+        contents.push_str(text);
+        let occupancy = cell.occupancy();
+        let pen = *cell.pen();
+        self.active_buffer_mut()[row][col].set(&contents, occupancy, pen);
+        dirty.start = dirty.start.min(row);
+        dirty.end = dirty.end.max(row + 1);
     }
 
     fn previous_cluster_is_non_ascii(&self) -> bool {

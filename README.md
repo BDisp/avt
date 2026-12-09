@@ -101,6 +101,14 @@ complete `contents()` to a text shaper, together with its width and `pen()`;
 `char()` returns only the first Unicode scalar, which is not sufficient for
 combining marks or emoji sequences.
 
+Standalone zero-width characters do not consume columns: they are attached to
+the previous cell, including across a soft wrap within the visible screen. If
+there is no accessible previous cell (including at the first visible column
+when its predecessor is only in scrollback), they are discarded. A cell's
+contents can therefore contain more than one grapheme cluster; text extraction,
+snapshots and dump/replay retain attached characters. These characters do not
+change the terminal's column-based wrapping into word wrapping.
+
 ```rust
 use avt::Terminal;
 
